@@ -8,8 +8,11 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
 use NyonCode\WireCore\Actions\ActionHalt;
 use NyonCode\WireCore\Actions\Support\HaltRender;
+use NyonCode\WireCore\Core\Actions\ActionResult;
 use NyonCode\WireCore\Core\Validation\ValidationPipeline;
+use NyonCode\WireCore\Foundation\Support\StateSeal;
 use ReflectionMethod;
+use Symfony\Component\HttpFoundation\Response;
 
 /**
  * A halt on any component: stop, ask, and go on where you stopped.
@@ -137,6 +140,7 @@ trait InteractsWithHalt
         $this->resolveHaltModalForm($halt);
 
         $this->setHaltModalState('show', true);
+        $this->sealHalt();
 
         // Drawn by the host's view, never by the island a call targeted.
         HaltRender::force($this);
@@ -175,11 +179,23 @@ trait InteractsWithHalt
      * raise the next halt on top of the state this one just cleared.
      *
      * @param  array<string, mixed>  $formData  Escape hatch for a caller submitting from code.
+     * @return Response|null The file the resumed action returned, handed back so
+     *                       Livewire delivers it to the browser.
      */
-    public function submitHaltModal(array $formData = []): void
+    public function submitHaltModal(array $formData = [])
     {
         if (! $this->hasPendingHalt()) {
-            return;
+            return null;
+        }
+
+        // The halt's state is public — the dialog binds its open flag and
+        // fields into it — but what it resumes and what it checks are the
+        // server's. A halt the server did not raise, or one whose rules or
+        // target were rewritten, is dropped rather than answered.
+        if (! StateSeal::verify($this->getHaltModalState('seal'), $this->haltSealPayload(), $this->haltSealScope())) {
+            $this->closeHaltModal();
+
+            return null;
         }
 
         $config = $this->getHaltModalData();
@@ -200,13 +216,39 @@ trait InteractsWithHalt
 
         $this->closeHaltModal();
 
-        $this->resumeHalt($resume, $data);
+        $download = $this->resumeHalt($resume, $data);
 
         $redirect = $context['redirectAfterConfirm'] ?? null;
 
         if (is_string($redirect) && $redirect !== '') {
             $this->redirect($redirect);
         }
+
+        return $download;
+    }
+
+    /**
+     * Seal what the server decided about the pending halt — its config and
+     * everything the resume reads — so {@see submitHaltModal()} can tell it
+     * from a rewrite. A host that adds to the resume state after the halt is
+     * shown seals again.
+     */
+    protected function sealHalt(): void
+    {
+        $this->setHaltModalState('seal', StateSeal::sign($this->haltSealPayload(), $this->haltSealScope()));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function haltSealPayload(): array
+    {
+        return ['config' => $this->getHaltModalData(), 'resume' => $this->haltResumeState()];
+    }
+
+    private function haltSealScope(): string
+    {
+        return 'halt|'.(method_exists($this, 'getId') ? $this->getId() : static::class);
     }
 
     /**
@@ -268,18 +310,29 @@ trait InteractsWithHalt
      * collected. A host that halted an *action* overrides this to re-execute
      * that action with `$confirmed` true instead.
      *
+     * What the resumed method returns is read the way an action callback's
+     * return is read ({@see ActionResult::from()}): a file comes back to be
+     * downloaded, a redirect is followed.
+     *
      * @param  array<string, mixed>  $resume
      * @param  array<string, mixed>  $data
+     * @return Response|null
      */
-    protected function resumeHalt(array $resume, array $data): void
+    protected function resumeHalt(array $resume, array $data)
     {
         $then = $resume['then'] ?? null;
 
         if (! is_string($then) || ! $this->isResumableHaltMethod($then)) {
-            return;
+            return null;
         }
 
-        $this->{$then}($data, (array) ($resume['arguments'] ?? []));
+        $result = ActionResult::from($this->{$then}($data, (array) ($resume['arguments'] ?? [])));
+
+        if ($result->shouldRedirect()) {
+            $this->redirect($result->redirect);
+        }
+
+        return $result->download;
     }
 
     /**

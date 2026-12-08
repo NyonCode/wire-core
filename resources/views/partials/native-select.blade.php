@@ -11,6 +11,9 @@
                                                   included (`wire:model.live`)
        $statePath       string                    Wire property path
        $options         array<array-key, string>  value => label map
+       $optionGroups    array<array-key, string>  value => heading; a run of options
+                                                  under one heading becomes an
+                                                  <optgroup> (optional)
        $placeholder     string|null               label of the empty choice, which a
                                                   single select always has (a multiple
                                                   list has no "none" row)
@@ -54,7 +57,7 @@
         'hover:border-gray-400 dark:hover:border-gray-500 transition-colors duration-150',
         'disabled:opacity-50 disabled:cursor-not-allowed',
         'dark:bg-gray-800 dark:border-gray-600 dark:text-white',
-        'border-red-500' => $hasError,
+        \NyonCode\WireCore\Foundation\View\Palette::getFieldStateBorderClasses() => $hasError,
     ])
 >
     {{-- A single select always has an empty row. Without one the browser shows
@@ -68,9 +71,20 @@
     @elseif(! $multiple)
         <option value="" @if($selectedValues === []) selected @endif>{{ $placeholder !== null && $placeholder !== '' ? $placeholder : '—' }}</option>
     @endif
+    @php
+        $optionGroups ??= [];
+        $openGroup = null;
+    @endphp
     @foreach($options as $optionValue => $optionLabel)
+        @php $optionGroup = $optionGroups[$optionValue] ?? null; @endphp
+        @if($optionGroup !== $openGroup)
+            @if($openGroup !== null)</optgroup>@endif
+            @if($optionGroup !== null)<optgroup label="{{ $optionGroup }}">@endif
+            @php $openGroup = $optionGroup; @endphp
+        @endif
         <option value="{{ $optionValue }}"@if(in_array((string) $optionValue, $disabledValues, true)) disabled @endif @if($selectedValues !== null && in_array((string) $optionValue, $selectedValues, true)) selected @endif>{{ $optionLabel }}</option>
     @endforeach
+    @if($openGroup !== null)</optgroup>@endif
 </select>
 @if($visibilityClass)
 </div>

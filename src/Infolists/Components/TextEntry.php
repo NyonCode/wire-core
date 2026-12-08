@@ -8,8 +8,8 @@ use Illuminate\Support\Str;
 use NyonCode\WireCore\Foundation\Concerns\CanBeCopyable;
 use NyonCode\WireCore\Foundation\Concerns\FormatsState;
 use NyonCode\WireCore\Foundation\Concerns\HasColor;
-use NyonCode\WireCore\Foundation\Concerns\HasFontWeight;
-use NyonCode\WireCore\Foundation\Enums\FontWeight;
+use NyonCode\WireCore\Foundation\Concerns\InteractsWithFontWeight;
+use NyonCode\WireCore\Foundation\View\Palette;
 
 /**
  * Text entry — the default entry. Supports number/money/date formatting (shared
@@ -21,11 +21,12 @@ class TextEntry extends Entry
     use CanBeCopyable;
     use FormatsState;
 
+    // weight() / getWeight() / getWeightClass(): shared with table columns.
+    use InteractsWithFontWeight;
+
     protected bool $badge = false;
 
     protected ?int $limit = null;
-
-    protected ?string $weight = null;
 
     protected bool $prose = false;
 
@@ -52,21 +53,6 @@ class TextEntry extends Entry
         $this->limit = $limit;
 
         return $this;
-    }
-
-    /**
-     * Font weight: e.g. 'normal', 'medium', 'semibold', 'bold'.
-     */
-    public function weight(string|FontWeight|null $weight): static
-    {
-        $this->weight = $weight instanceof FontWeight ? $weight->value : $weight;
-
-        return $this;
-    }
-
-    public function getWeight(): ?string
-    {
-        return $this->weight;
     }
 
     /** Render the value as prose (preserving whitespace and paragraphs). */
@@ -124,7 +110,7 @@ class TextEntry extends Entry
         $color = $this->getColor();
 
         return $color !== null
-            ? HasColor::getTextColorClasses($color)
+            ? Palette::getTextColorClasses($color)
             : 'text-gray-900 dark:text-white';
     }
 
@@ -136,12 +122,7 @@ class TextEntry extends Entry
      */
     public function getBadgeColorClass(): string
     {
-        return HasColor::getBadgeColorClasses($this->getColor() ?? 'gray');
-    }
-
-    public function getWeightClass(): string
-    {
-        return HasFontWeight::getFontWeightClasses((string) $this->weight);
+        return Palette::getBadgeColorClasses($this->getColor() ?? 'gray');
     }
 
     public function getFormattedState(): string

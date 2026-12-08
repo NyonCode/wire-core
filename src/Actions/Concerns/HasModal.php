@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace NyonCode\WireCore\Actions\Concerns;
 
 use Closure;
+use Illuminate\Contracts\Support\Htmlable;
+use Illuminate\Support\HtmlString;
 use Livewire\Component;
 use NyonCode\WireCore\Actions\Contracts\ModalForm;
 use NyonCode\WireCore\Actions\ModalStep;
 use NyonCode\WireCore\Actions\Support\ModalForms;
 use NyonCode\WireCore\Core\State\StateContainer;
+use NyonCode\WireCore\Core\Support\Deprecation;
 use NyonCode\WireCore\Core\Support\Trans;
 use NyonCode\WireCore\Foundation\Colors\Color;
 use NyonCode\WireCore\Foundation\Concerns\HasColor;
@@ -18,6 +21,7 @@ use NyonCode\WireCore\Foundation\Enums\ModalWidth;
 use NyonCode\WireCore\Foundation\Icons\Icon;
 use NyonCode\WireCore\Foundation\Support\EnumResolver;
 use NyonCode\WireCore\Foundation\Support\ModalDefaults;
+use NyonCode\WireCore\Foundation\View\Palette;
 use NyonCode\WireCore\Infolists\Infolist;
 use NyonCode\WireCore\Modals\Contracts\ModalContract;
 use NyonCode\WireCore\Modals\Modal;
@@ -71,6 +75,8 @@ trait HasModal
 
     /** @var Infolist|Closure|null Infolist instance or closure returning Infolist */
     protected Infolist|Closure|null $infolistInstance = null;
+
+    protected Htmlable|Closure|null $modalContent = null;
 
     /** @var array<string, mixed>|null */
     protected ?array $modalFormValidation = null;
@@ -334,6 +340,62 @@ trait HasModal
     }
 
     /**
+     * Put markup of your own in the modal's body — a rendered view, or any
+     * {@see Htmlable}.
+     *
+     * For what is neither a form nor an infolist: a timeline, a preview, a
+     * report the action looks up. A Closure is handed the action's record
+     * (null on a header or bulk action) and returns the Htmlable to draw. The
+     * modal is read-only — no confirmation text and no submit, only the close
+     * button — unless the action also has a form, which keeps its submit.
+     *
+     *   ->modalContent(fn (Order $record) => view('orders.timeline', ['order' => $record]))
+     */
+    public function modalContent(Htmlable|Closure|null $content): static
+    {
+        $this->modalContent = $content;
+
+        if ($content !== null) {
+            $this->hasModal = true;
+        }
+
+        return $this;
+    }
+
+    public function hasModalContent(): bool
+    {
+        return $this->modalContent !== null;
+    }
+
+    /**
+     * The modal's own markup, resolved against the action's record, or null.
+     *
+     * Rendered here, into an {@see HtmlString}. A `view()` is Renderable as
+     * well as Htmlable, and Laravel renders every Renderable it finds in a
+     * view's data to a plain string before the view runs — so handed through
+     * the modal shell's partials as it was, it reached `{{ }}` as a string and
+     * printed as escaped markup.
+     */
+    public function getModalContent(mixed $context = null): ?Htmlable
+    {
+        $content = $this->modalContent instanceof Closure
+            ? ($this->modalContent)($context)
+            : $this->modalContent;
+
+        return $content instanceof Htmlable ? new HtmlString($content->toHtml()) : null;
+    }
+
+    /**
+     * Whether the modal only shows something: an infolist, or content of its
+     * own with no form beside it. A read-only modal draws no submit button.
+     */
+    public function isReadOnlyModal(): bool
+    {
+        return $this->hasInfolistModal()
+            || ($this->hasModal && $this->hasModalContent() && ! $this->hasFormModal());
+    }
+
+    /**
      * Configure this action's modal from a declarative modal config object.
      *
      * Accepts any {@see ModalContract}: Modal, SlideOver, ConfirmationDialog or
@@ -482,14 +544,26 @@ trait HasModal
             return ($this->modalDescriptionCallback)($context);
         }
 
-        return $this->modalDescription ?? ($this->doesRequireConfirmation() ? Trans::get('wire-core::actions.confirm_description') : null);
+        return $this->modalDescription ?? ($this->isConfirmationRequired() ? Trans::get('wire-core::actions.confirm_description') : null);
     }
 
+    /**
+     * @deprecated since 2.11, use isConfirmationRequired() instead; removed in 3.0.
+     */
     public function doesRequireConfirmation(): bool
+    {
+        Deprecation::method('Action::doesRequireConfirmation', 'Action::isConfirmationRequired', '3.0');
+
+        return $this->isConfirmationRequired();
+    }
+
+    /** Whether the modal is a bare confirmation — no form, no infolist, no content, no steps. */
+    public function isConfirmationRequired(): bool
     {
         return $this->hasModal
             && $this->formInstance === null
             && $this->infolistInstance === null
+            && $this->modalContent === null
             && ! $this->hasMultipleSteps();
     }
 
@@ -900,11 +974,13 @@ trait HasModal
             'hasForm' => $this->hasFormModal(),
             'hasFormInstance' => $this->hasFormInstance(),
             'hasInfolist' => $this->hasInfolistModal(),
-            'isConfirmation' => $this->doesRequireConfirmation(),
+            'hasContent' => $this->hasModalContent(),
+            'isReadOnly' => $this->isReadOnlyModal(),
+            'isConfirmation' => $this->isConfirmationRequired(),
             'actionColor' => $this->getColor(),
-            'submitButtonClasses' => HasColor::getModalSubmitButtonClasses($this->getColor()),
+            'submitButtonClasses' => Palette::getModalSubmitButtonClasses($this->getColor()),
             // Enhanced modal features
-            'footerActions' => $this->getModalFooterActionsConfig(),
+            'footerActions' => $this->getModalFooterActionsConfig($context),
             'headerActions' => $this->getModalHeaderActionsConfig(),
             'steps' => $this->hasMultipleSteps() ? $this->getStepsConfig($context) : null,
             'currentStep' => $this->hasMultipleSteps() ? 0 : null,
@@ -1119,15 +1195,30 @@ trait HasModal
     /**
      * @return array<int, mixed>
      */
-    public function getModalFooterActionsConfig(): array
+    public function getModalFooterActionsConfig(mixed $context = null): array
     {
-        return array_map(function ($action) {
-            if (is_object($action) && method_exists($action, 'toArray')) {
-                return $action->toArray();
+        $config = [];
+
+        foreach ($this->modalFooterActions as $action) {
+            if (! is_object($action) || ! method_exists($action, 'toArray')) {
+                $config[] = $action;
+
+                continue;
             }
 
-            return $action;
-        }, $this->modalFooterActions);
+            // Not drawn when the user may not use it on this record; drawn inert
+            // when disabled. The host refuses a call naming either.
+            if (method_exists($action, 'canExecute') && ! $action->canExecute($context)) {
+                continue;
+            }
+
+            $config[] = [
+                ...$action->toArray(),
+                'disabled' => method_exists($action, 'isDisabled') && $action->isDisabled($context),
+            ];
+        }
+
+        return $config;
     }
 
     /**

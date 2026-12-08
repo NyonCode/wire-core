@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace NyonCode\WireCore\Actions\Concerns;
 
 use Closure;
+use Illuminate\Contracts\Support\Htmlable;
 use NyonCode\WireCore\Actions\Action;
 use NyonCode\WireCore\Actions\ActionHalt;
 use NyonCode\WireCore\Actions\BaseAction;
@@ -25,16 +26,20 @@ use NyonCode\WireCore\Core\Plugin\Hooks\ActionExecutedPayload;
 use NyonCode\WireCore\Core\Plugin\Hooks\ActionExecutingPayload;
 use NyonCode\WireCore\Core\Plugin\HookTarget;
 use NyonCode\WireCore\Core\Support\Trans;
+use NyonCode\WireCore\Exceptions\QueuedActionException;
 use NyonCode\WireCore\Foundation\Components\LayoutComponent;
+use NyonCode\WireCore\Foundation\Contracts\ClassifiesComponentActions;
 use NyonCode\WireCore\Foundation\Contracts\HasFieldActions;
 use NyonCode\WireCore\Foundation\Enums\Hook;
 use NyonCode\WireCore\Foundation\Schema\Section;
+use NyonCode\WireCore\Foundation\Support\QueuedInitiator;
 use NyonCode\WireCore\Infolists\Components\Entry;
 use NyonCode\WireCore\Infolists\Components\RepeatableEntry;
 use NyonCode\WireCore\Infolists\Infolist;
 use NyonCode\WireCore\Modals\ModalStack;
 use NyonCode\WireCore\Notifications\Notification;
 use NyonCode\WireCore\Notifications\NotificationManager;
+use Symfony\Component\HttpFoundation\Response;
 
 /**
  * Canonical, form-agnostic action runtime shared by every action host
@@ -133,13 +138,14 @@ trait InteractsWithActions
      * hooks. Hosts call this instead of reaching for the flag themselves.
      *
      * @param  array<string, mixed>  $haltContext  The halt's stored `context` bag.
+     * @return mixed
      */
-    protected function withHaltConfirmContext(array $haltContext, Closure $execute): void
+    protected function withHaltConfirmContext(array $haltContext, Closure $execute)
     {
         $this->runBeforeCallbacksOnConfirm = ($haltContext['skipBeforeOnConfirm'] ?? true) === false;
 
         try {
-            $execute();
+            return $execute();
         } finally {
             $this->runBeforeCallbacksOnConfirm = false;
         }
@@ -307,16 +313,26 @@ trait InteractsWithActions
      * {@see BaseAction}; callers filter the result to
      * the kind they expect. Shared by the standalone host's `resolveAction()` and
      * wire-table's `findAction()`/`findHeaderAction()`/`findBulkAction()`.
+     *
+     * `$context` is the record the lookup is for, when the caller has one: a
+     * nested action is only reachable through a parent the user may run on it.
      */
-    protected function matchRegisteredAction(BaseAction $action, string $name): ?BaseAction
+    protected function matchRegisteredAction(BaseAction $action, string $name, mixed $context = null): ?BaseAction
     {
         if ($action->getName() === $name) {
             return $action;
         }
 
+        // A nested action is reached through its parent, so it is reachable
+        // only where the parent is: mounting it by name must not skip the
+        // parent's own authorization, visibility or disabled state.
+        if (! $action->canExecute($context) || $action->isDisabled($context)) {
+            return null;
+        }
+
         foreach ($action->getRegisteredActions() as $nested) {
             if ($nested instanceof BaseAction) {
-                $found = $this->matchRegisteredAction($nested, $name);
+                $found = $this->matchRegisteredAction($nested, $name, $context);
 
                 if ($found !== null) {
                     return $found;
@@ -350,12 +366,22 @@ trait InteractsWithActions
      */
     protected function dispatchQueuedAction(object $action, array $recordIds, array $data): void
     {
+        // Refused here, in the request, rather than on the worker after the
+        // user has been told the action is on its way.
+        if (! method_exists($this, 'resolveActionByName')) {
+            throw QueuedActionException::hostCannotQueue($action->getName(), static::class);
+        }
+
+        // Who started it travels as a key: the worker signs them in for the
+        // job, so the action's own checks see them and the completion notice
+        // is theirs rather than nobody's.
         $job = new RunActionJob(
             host: static::class,
             actionName: $action->getName(),
             recordKeys: $recordIds,
             formData: $data,
             completionMessage: $this->queuedActionCompletionMessage($action),
+            initiator: QueuedInitiator::current(),
         );
 
         $connection = method_exists($action, 'getQueueConnection') ? $action->getQueueConnection() : null;
@@ -363,7 +389,7 @@ trait InteractsWithActions
 
         dispatch($job->onConnection($connection)->onQueue($queue));
 
-        $this->sendNotification(Notification::info(
+        $this->sendActionNotification(Notification::info(
             Trans::get('wire-core::messages.action_queued', ['action' => $action->getLabel() ?? $action->getName()])
         ));
     }
@@ -558,6 +584,10 @@ trait InteractsWithActions
      * @param  string  $haltKey  Key for the halt modal ('__bulk__', '__header__', or a record key)
      * @param  string  $actionType  'row', 'bulk', or 'header'
      * @param  bool  $confirmed  Whether this is a confirmed re-execution
+     * @return Response|null The file the callback returned for the browser to
+     *                       download. Livewire delivers a download only from the
+     *                       return value of the method the browser called, so
+     *                       every public entry point that reaches this returns it.
      */
     protected function executeActionPipeline(
         mixed $action,
@@ -565,12 +595,12 @@ trait InteractsWithActions
         string $haltKey,
         string $actionType,
         bool $confirmed = false,
-    ): void {
+    ): ?Response {
         // A disabled action is shown but must not run: the button only looks
         // inert, and a crafted `wire:click` (or a stale one, rendered before the
         // action turned disabled) reaches this pipeline all the same.
         if (method_exists($action, 'isDisabled') && $action->isDisabled($payload['record'] ?? null)) {
-            return;
+            return null;
         }
 
         $data = $payload['data'] ?? [];
@@ -623,7 +653,7 @@ trait InteractsWithActions
         if (method_exists($action, 'isQueued') && $action->isQueued()) {
             $this->dispatchQueuedAction($action, $recordIds, $data);
 
-            return;
+            return null;
         }
 
         // Build ActionContext
@@ -712,7 +742,7 @@ trait InteractsWithActions
                 return ActionResult::halt();
             }
 
-            return $result instanceof ActionResult ? $result : ActionResult::success();
+            return ActionResult::from($result);
         };
 
         // Execute through Core ActionPipeline
@@ -724,7 +754,7 @@ trait InteractsWithActions
         if ($pendingHalt instanceof ActionHalt) {
             $this->showHaltModal($haltKey, $action->getName(), $pendingHalt, $data, $actionType);
 
-            return;
+            return null;
         }
 
         // Resulting notification: an explicit ActionResult notification wins;
@@ -805,6 +835,8 @@ trait InteractsWithActions
 
         // Dispatch ActionExecuted event
         event(new ActionExecuted($sourceId, $action->getName(), $recordIds, $pipelineResult->isSuccess()));
+
+        return $pipelineResult->download;
     }
 
     /**
@@ -879,7 +911,18 @@ trait InteractsWithActions
             }
         }
 
-        if ($footer === null) {
+        $isBulk = (bool) $this->getMountedActionState('isBulk');
+        $isHeader = (bool) $this->getMountedActionState('isHeaderAction');
+        // A footer button acts on the frame's record; a bulk or header frame
+        // has none to judge a record-scoped rule by.
+        $record = (! $isBulk && ! $isHeader) ? $context : null;
+
+        // The call names a button; it runs only one the user could have
+        // clicked — on an action they may still run, and not hidden, refused
+        // or disabled itself.
+        if ($footer === null
+            || ! $action->canExecute($record) || $action->isDisabled($record)
+            || ! $footer->canExecute($record) || $footer->isDisabled($record)) {
             return;
         }
 
@@ -905,8 +948,6 @@ trait InteractsWithActions
             $formData = $footer->shouldSubmitForm()
                 ? $this->dehydrateMountedActionFormData($this->getMountedActionFormData())
                 : $this->getMountedActionFormData();
-            $isBulk = (bool) $this->getMountedActionState('isBulk');
-            $isHeader = (bool) $this->getMountedActionState('isHeaderAction');
 
             $this->invokeActionCallback($callback, array_merge($this->actionCallbackBindings(), [
                 'data' => $formData,
@@ -1121,6 +1162,22 @@ trait InteractsWithActions
     }
 
     /**
+     * The current action modal's own markup ({@see HasModal::modalContent()}),
+     * resolved against the frame's record, or null. Rendered fresh on every
+     * request: an Htmlable is not state a Livewire round trip carries.
+     */
+    public function getActionModalContent(): ?Htmlable
+    {
+        if (! $this->isActionModalVisible() || ! $this->getMountedActionState('name')) {
+            return null;
+        }
+
+        [$action, $context] = $this->resolveCurrentModalAction();
+
+        return $action?->getModalContent($context);
+    }
+
+    /**
      * The resolved form instance for the current action modal, or null.
      *
      * Form-agnostic default: wire-core hosts have no form runtime, so the modal
@@ -1170,12 +1227,6 @@ trait InteractsWithActions
 
             [$component, $action] = $match;
 
-            $callback = $action->getActionCallback();
-
-            if ($callback === null) {
-                return;
-            }
-
             $record = $infolist->getRecord();
             $state = null;
 
@@ -1186,6 +1237,18 @@ trait InteractsWithActions
             } elseif ($component instanceof Entry) {
                 $component->record($infolist->getRecord());
                 $state = $component->getState();
+            }
+
+            // The call names an action; it runs only one the user could have
+            // clicked on this record — the rule the button was drawn by.
+            if (! app(ClassifiesComponentActions::class)->isRunnable($action, $record)) {
+                return;
+            }
+
+            $callback = $action->getActionCallback();
+
+            if ($callback === null) {
+                return;
             }
 
             $this->invokeActionCallback($callback, [

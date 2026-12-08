@@ -210,6 +210,8 @@ return [
     | works on Tailwind 3 and 4 alike.
     |
     | An unrecognised hue keeps the shipped default rather than rendering grey.
+    | `info` is also what an alert or callout draws for a hue it does not own,
+    | so the informational colour is set here once.
     |
     | `primary` is not here: re-point `--color-primary-*` in your own `@theme`
     | block, which is a different and older mechanism.
@@ -244,6 +246,21 @@ return [
     */
     'resources' => [
         //
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Search
+    |--------------------------------------------------------------------------
+    |
+    | How many words of a search term are searched. Each word becomes a clause
+    | per searchable column, so an unbounded term is an unbounded statement;
+    | the words past this many are ignored. A search box can set its own with
+    | SearchConfig::maxTerms().
+    |
+    */
+    'search' => [
+        'max_terms' => 16,
     ],
 
     /*

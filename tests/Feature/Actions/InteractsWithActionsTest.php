@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\HtmlString;
 use Livewire\Component;
 use Livewire\Livewire;
 use NyonCode\WireCore\Actions\Action;
@@ -10,6 +12,7 @@ use NyonCode\WireCore\Actions\BulkAction;
 use NyonCode\WireCore\Actions\Concerns\InteractsWithActions;
 use NyonCode\WireCore\Actions\ModalFooterAction;
 use NyonCode\WireCore\Core\Actions\ActionResult;
+use NyonCode\WireCore\Exceptions\QueuedActionException;
 use NyonCode\WireCore\Modals\SlideOver;
 
 beforeEach(function () {
@@ -58,6 +61,7 @@ class CoreActionsHost extends Component
             'afterHalts' => Action::make('afterHalts')->after(fn ($action) => $action->halt())->action(fn () => $this->log = 'ran'),
             'beforeNoHalt' => Action::make('beforeNoHalt')->before(fn () => null)->action(fn () => $this->log = 'ran'),
             'noop' => Action::make('noop'),
+            'queuedOne' => Action::make('queuedOne')->queue()->action(fn () => $this->log = 'ran'),
             'defaults' => Action::make('defaults')->action(fn ($record = null, $extra = 'def') => $this->log = (string) $extra),
             'purge' => BulkAction::make('purge')->deselectRecordsAfterCompletion()->action(fn () => null),
             'footer' => Action::make('footer')
@@ -66,6 +70,14 @@ class CoreActionsHost extends Component
                     ModalFooterAction::make('touch')->submitsForm()->action(fn ($set) => $set('touched', true)),
                 ])
                 ->action(fn () => null),
+            // Content of the action's own: read-only, in either shell.
+            'contentSlide' => Action::make('contentSlide')
+                ->modalHeading('History')
+                ->slideOver()
+                ->modalContent(fn () => new HtmlString('<p data-testid="own-content">three entries</p>')),
+            'contentDialog' => Action::make('contentDialog')
+                ->modalHeading('History')
+                ->modalContent(new HtmlString('<p data-testid="own-content">three entries</p>')),
             // A left-pinned slide-over that becomes a bottom-sheet below a custom
             // md breakpoint. Position comes from the SlideOver config object; the
             // core modal-host must carry BOTH the panel edge and the breakpoint
@@ -369,6 +381,20 @@ it('carries a custom mobileBreakpoint into the core modal-host slide-over (regre
         ->assertDontSeeHtml('sm:translate-y-0');
 });
 
+it('draws an action\'s own content read-only: no question, no submit', function (string $name) {
+    Livewire::test(CoreActionsHost::class)
+        ->call('openModal', $name)
+        ->assertSeeHtml('data-testid="own-content"')
+        ->assertSee('three entries')
+        ->assertSeeHtml('data-testid="modal-cancel"')
+        ->assertDontSeeHtml('data-testid="modal-submit"')
+        ->assertDontSee(__('wire-core::actions.confirm_description'));
+})->with(['slide-over' => 'contentSlide', 'dialog' => 'contentDialog']);
+
+it('has no modal content to draw while no modal is open', function () {
+    expect(Livewire::test(CoreActionsHost::class)->instance()->getActionModalContent())->toBeNull();
+});
+
 it('carries a SlideOver config position into the core modal-host slide-over (regression: left was dropped)', function () {
     Livewire::test(CoreActionsHost::class)
         ->call('openModal', 'slideLeft')
@@ -376,4 +402,16 @@ it('carries a SlideOver config position into the core modal-host slide-over (reg
         ->assertSeeHtml('md:left-0')
         ->assertSeeHtml('md:-translate-x-full')
         ->assertDontSeeHtml('md:right-0');
+});
+
+it('refuses to queue an action on a host the worker cannot look it up on', function () {
+    // The job rebuilds the host and asks it for the action by name; a host
+    // without that lookup used to dispatch anyway and fail on the worker,
+    // after telling the user the action was on its way.
+    Queue::fake();
+
+    expect(fn () => Livewire::test(CoreActionsHost::class)->call('fire', 'queuedOne'))
+        ->toThrow(QueuedActionException::class, 'cannot be queued');
+
+    Queue::assertNothingPushed();
 });
