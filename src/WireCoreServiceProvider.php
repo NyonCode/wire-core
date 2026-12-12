@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace NyonCode\WireCore;
 
+use Illuminate\Contracts\Http\Kernel as HttpKernelContract;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Notifications\ChannelManager;
 use Illuminate\Support\Facades\Blade;
@@ -60,6 +61,9 @@ use NyonCode\WireCore\Foundation\Components\Component;
 use NyonCode\WireCore\Foundation\Contracts\ClassifiesComponentActions;
 use NyonCode\WireCore\Foundation\Contracts\ResolvesRecordUrls;
 use NyonCode\WireCore\Foundation\Contracts\RunsComponentActions;
+use NyonCode\WireCore\Foundation\Contracts\SanitizesHtml;
+use NyonCode\WireCore\Foundation\Html\RichContentExtensions;
+use NyonCode\WireCore\Foundation\Html\SymfonyHtmlSanitizer;
 use NyonCode\WireCore\Foundation\Icons\IconManager;
 use NyonCode\WireCore\Foundation\Icons\IconSet;
 use NyonCode\WireCore\Foundation\Icons\IconSprite;
@@ -69,6 +73,7 @@ use NyonCode\WireCore\Foundation\Mentions\MentionRenderer;
 use NyonCode\WireCore\Foundation\Registration\Catalog;
 use NyonCode\WireCore\Foundation\Registration\ClassDiscovery;
 use NyonCode\WireCore\Foundation\Registration\DiscoveryCache;
+use NyonCode\WireCore\Foundation\Routing\AuthenticateAfter;
 use NyonCode\WireCore\Foundation\Routing\ClientNavigation;
 use NyonCode\WireCore\Foundation\Routing\Contracts\AuthorizesUrls;
 use NyonCode\WireCore\Foundation\Routing\Contracts\ResolvesPageUrls;
@@ -77,6 +82,7 @@ use NyonCode\WireCore\Foundation\Routing\UnguardedUrls;
 use NyonCode\WireCore\Foundation\Routing\UnroutedPageUrls;
 use NyonCode\WireCore\Foundation\Routing\WireRoutes;
 use NyonCode\WireCore\Foundation\Setup\EnvFile;
+use NyonCode\WireCore\Foundation\Support\IslandRenderSkip;
 use NyonCode\WireCore\Foundation\Support\IslandViewScope;
 use NyonCode\WireCore\Foundation\Support\PartialRenderHook;
 use NyonCode\WireCore\Foundation\Support\RecordVersion;
@@ -147,6 +153,7 @@ class WireCoreServiceProvider extends PackageServiceProvider
                 $this->bootModals();
                 $this->bootPlugins();
                 $this->bootResources();
+                $this->bootRouting();
                 $this->bootTours();
                 // Queued work runs in the tenant it was dispatched in (ADR 0040 §9).
                 $this->app->make(CarriesTenantThroughQueue::class)->register($this->app->make('events'));
@@ -286,6 +293,11 @@ class WireCoreServiceProvider extends PackageServiceProvider
         // Under Testbench that means the first test of a process silently has no
         // hook and later ones do — which is exactly how it presented.
         ComponentHookRegistry::register(PartialRenderHook::class);
+
+        // A skipped render skips the island the call was aimed at, too. Its
+        // provide() hooks dehydrate ahead of Livewire's island flush, which only
+        // the register phase guarantees.
+        ComponentHookRegistry::register(IslandRenderSkip::class);
 
         // A modal mounted by a call that targeted another island (a row action
         // without a modal of its own opening one) still answers with the modal.
@@ -797,6 +809,17 @@ class WireCoreServiceProvider extends PackageServiceProvider
             $app->make(MentionRegistry::class),
             $app->make(ResolvesRecordUrls::class),
         ));
+
+        // The one owner of HTML sanitisation: rich-text fields call it on the way
+        // into the database, every rich-content surface on the way out. A
+        // singleton so a configured sanitiser is built once per policy, not per
+        // table cell; singletonIf so an application can bind its own.
+        $this->app->singletonIf(SanitizesHtml::class, SymfonyHtmlSanitizer::class);
+
+        // The application's custom nodes and marks, registered at boot and read
+        // by every editor and display surface. A singleton, not scoped: Octane
+        // would otherwise forget the registrations after the first request.
+        $this->app->singleton(RichContentExtensions::class);
     }
 
     /**
@@ -901,6 +924,18 @@ class WireCoreServiceProvider extends PackageServiceProvider
             $key,
             array_filter($options, is_string(...), ARRAY_FILTER_USE_KEY),
         ));
+    }
+
+    /**
+     * `wire-core.routes.authenticate_after`: the application's own sign-in
+     * middleware, ahead of the guard a route group requires.
+     */
+    protected function bootRouting(): void
+    {
+        $this->app->make(AuthenticateAfter::class)->apply(
+            $this->app->make(HttpKernelContract::class),
+            (array) config('wire-core.routes.authenticate_after', []),
+        );
     }
 
     protected function bootResources(): void
